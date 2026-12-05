@@ -1,7 +1,7 @@
 import { universalFetch } from "./httpClient";
 import { getEnabledApiEndpoints, getProxyUrl, AudioQuality, getQualityBr, MUSIC_SOURCES } from '../settings';
 import { lxSourceEngine } from './lxSourceAdapter';
-import { isSameSong } from '../utils/songUtils';
+import { isSameSong, isTrialAudioDuration } from '../utils/songUtils';
 
 export interface FallbackSongResult {
   fallbackSong: OnlineSong;
@@ -263,6 +263,17 @@ export interface LyricData {
   original: string;
   translated: string;
   romanized: string;
+}
+
+function isTrialApiPayload(payload: any, expectedDuration?: number): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.freeTrialInfo) return true;
+  const rawTime = Number(payload.time || payload.duration || 0);
+  if (Number.isFinite(rawTime) && rawTime > 0) {
+    const durationSec = rawTime > 1000 ? rawTime / 1000 : rawTime;
+    return isTrialAudioDuration(durationSec, expectedDuration);
+  }
+  return false;
 }
 
 export const MusicApiService = {
@@ -557,7 +568,7 @@ export const MusicApiService = {
     songId: string,
     source: string,
     quality: AudioQuality | string = 'high',
-    extraInfo?: { name?: string; singer?: string; artist?: string }
+    extraInfo?: { name?: string; singer?: string; artist?: string; duration?: number }
   ): Promise<string | null> {
     const candidates = await this.getSongUrlCandidates(songId, source, quality, extraInfo);
     return candidates.length > 0 ? candidates[0] : null;
@@ -571,7 +582,7 @@ export const MusicApiService = {
     songId: string,
     source: string,
     quality: AudioQuality | string = 'high',
-    extraInfo?: { name?: string; singer?: string; artist?: string }
+    extraInfo?: { name?: string; singer?: string; artist?: string; duration?: number }
   ): Promise<string[]> {
     const q: AudioQuality = typeof quality === 'string' && ['standard', 'high', 'lossless', 'hires'].includes(quality)
       ? (quality as AudioQuality)
@@ -609,7 +620,11 @@ export const MusicApiService = {
         if (resp.ok) {
           const resData = await resp.json();
           if (resData?.code === 0 && resData?.data?.url) {
-            addCandidate(resData.data.url);
+            if (isTrialApiPayload(resData.data, extraInfo?.duration)) {
+              console.warn(`[MusicApi] 跳过海棠试听直链: ${source}/${songId}`);
+            } else {
+              addCandidate(resData.data.url);
+            }
           }
         }
       } catch (e) {
@@ -627,8 +642,16 @@ export const MusicApiService = {
         });
         if (response.ok) {
           const data = await response.json();
-          if (data?.data?.[0]?.url) {
-            addCandidate(data.data[0].url);
+          const track = data?.data?.[0];
+          if (track?.url) {
+            if (isTrialApiPayload(track, extraInfo?.duration)) {
+              console.warn(`[MusicApi] 跳过网易云官方试听直链: ${songId}`, {
+                freeTrialInfo: track.freeTrialInfo,
+                time: track.time,
+              });
+            } else {
+              addCandidate(track.url);
+            }
           }
         }
       } catch (e) {
@@ -658,8 +681,12 @@ export const MusicApiService = {
             if (resp.ok) {
               const xData = await resp.json();
               if (xData?.code === 200 && xData?.url) {
-                addCandidate(xData.url);
-                break;
+                if (isTrialApiPayload(xData, extraInfo?.duration)) {
+                  console.warn(`[MusicApi] 跳过星海试听直链 (${domain}): ${source}/${songId}`);
+                } else {
+                  addCandidate(xData.url);
+                  break;
+                }
               }
             }
           } catch (_err) {
@@ -676,7 +703,11 @@ export const MusicApiService = {
       try {
         const data = await postRequest('url', { id: songId, source, br });
         if (data?.url) {
-          addCandidate(data.url);
+          if (isTrialApiPayload(data, extraInfo?.duration)) {
+            console.warn(`[MusicApi] 跳过聚合节点试听直链: ${source}/${songId}`);
+          } else {
+            addCandidate(data.url);
+          }
         }
       } catch (err) {
         console.warn('postRequest endpoints failed:', err);
@@ -711,7 +742,7 @@ export const MusicApiService = {
    * 结合语义匹配置信度验证找到最匹配的版本，并尝试解析出可用播放直链。
    */
   async resolveCrossPlatformFallback(
-    song: { id: string; originalId?: string; name: string; artist: string; source: string; album?: string },
+    song: { id: string; originalId?: string; name: string; artist: string; source: string; album?: string; duration?: number },
     quality: AudioQuality | string = 'high',
     options: { excludeUrls?: Iterable<string>; excludeSources?: string[] } = {}
   ): Promise<FallbackSongResult | null> {
@@ -768,6 +799,7 @@ export const MusicApiService = {
           name: matched.name,
           singer: matched.artist,
           artist: matched.artist,
+          duration: matched.duration || song.duration,
         })).filter(u => !excludedUrlSet.has(u));
 
         if (playUrls.length > 0) {

@@ -220,3 +220,23 @@ export function isAudioFile(fileName: string): boolean {
   const lowerName = fileName.toLowerCase();
   return AUDIO_EXTENSIONS.some(ext => lowerName.endsWith(ext));
 }
+
+/**
+ * 判断音频实际时长是否为平台 VIP 试听片段（常见为 30 秒或 45 秒截断）。
+ * @param actualDurationSec 实际解析/加载出的音频时长（秒）
+ * @param expectedDurationSec 歌曲元数据预期总时长（秒，可能为 0 或缺失）
+ */
+export function isTrialAudioDuration(actualDurationSec: number, expectedDurationSec?: number): boolean {
+  if (!Number.isFinite(actualDurationSec) || actualDurationSec <= 0) {
+    return false;
+  }
+
+  if (typeof expectedDurationSec === 'number' && Number.isFinite(expectedDurationSec) && expectedDurationSec > 0) {
+    if (expectedDurationSec < 60) {
+      return false;
+    }
+    return actualDurationSec <= 45 && actualDurationSec < expectedDurationSec * 0.5;
+  }
+
+  return actualDurationSec >= 28 && actualDurationSec <= 32;
+}

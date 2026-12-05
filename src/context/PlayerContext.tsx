@@ -54,6 +54,7 @@ import {
   stripEphemeralStreamUrl,
   isSameSong,
   deduplicateSongs,
+  isTrialAudioDuration,
 } from '../utils/songUtils';
 import {
   backupFavoritesToCloud,
@@ -975,6 +976,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         name: song.name,
         singer: song.artist,
         artist: song.artist,
+        duration: song.duration,
       });
       if (playUrl) resourceCache.setUrl(song.source, apiId, quality, playUrl);
     }
@@ -1003,6 +1005,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       audio.removeEventListener('canplay', onCanPlayRef.current.canplay);
       audio.removeEventListener('loadeddata', onCanPlayRef.current.canplay);
       audio.removeEventListener('loadedmetadata', onCanPlayRef.current.canplay);
+      if (onCanPlayRef.current.durationchange) {
+        audio.removeEventListener('durationchange', onCanPlayRef.current.durationchange);
+      }
       audio.removeEventListener('error', onCanPlayRef.current.error);
       onCanPlayRef.current = null;
     }
@@ -1047,6 +1052,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsLoading(!song.isLocal && !usedLocalMatch);
       let playUrl: string | null = null;
       let activeSong: Song = song;
+      let expectedDuration = song.duration || 0;
+      let trialFallbackCandidate: { url: string; song: Song } | null = null;
+      let allowTrialFallback = false;
+      let notifiedTrialSwitch = false;
+      let pendingHealInfo: { sourceName: string; reason: 'empty' | 'error' | 'trial' } | null = null;
+      let candidateUrls: string[] = [];
+      let candidateIndex = 0;
+      let attemptedForceRefresh = false;
 
       // 1. 优先使用本地已下载音频（首选本机 HTTP Range 流媒体，降级为 Blob URL），不存在时再解析在线音频直链
       if (usedLocalMatch && matchedLocalPath) {
@@ -1073,20 +1086,26 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (currentSession !== playSessionIdRef.current) return;
 
         if (fallback) {
-          const { fallbackSong, playUrl: fallbackUrl, sourceName } = fallback;
-          toast.success(`原音源已失效，已自动为您切换至【${sourceName}】播放`);
+          const { fallbackSong, playUrl: fallbackUrl, playUrls: fallbackUrls, sourceName } = fallback;
           playUrl = fallbackUrl;
+          candidateUrls = (fallbackUrls || [fallbackUrl]).filter(Boolean);
+          candidateIndex = 1;
+          attemptedForceRefresh = true;
+          if (expectedDuration <= 0 && fallbackSong.duration > 0) {
+            expectedDuration = fallbackSong.duration;
+          }
           const healedSong: Song = {
             ...activeSong,
             id: `online_${fallbackSong.source}_${fallbackSong.id}`,
             originalId: fallbackSong.id,
             source: fallbackSong.source,
+            duration: fallbackSong.duration || activeSong.duration,
             pic: fallbackSong.pic || activeSong.pic,
             pic_id: fallbackSong.pic_id,
             lyric_id: fallbackSong.lyric_id,
           };
-          healSongInStorageAndState(activeSong, healedSong);
           activeSong = healedSong;
+          pendingHealInfo = { sourceName, reason: 'empty' };
         }
       }
 
@@ -1238,10 +1257,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       let handlingError = false;
       const failedUrls = new Set<string>();
       const failedSources = new Set<string>();
-      let candidateUrls: string[] = [];
-      let candidateIndex = 0;
       let attemptedLocalBlobFallback = false;
-      let attemptedForceRefresh = false;
 
       const clearLoadWatchdog = () => {
         if (audioLoadWatchdogRef.current) {
@@ -1250,26 +1266,37 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       };
 
-      const onCanPlay = () => {
-        if (currentSession !== playSessionIdRef.current) return;
-        mediaReady = true;
-        clearLoadWatchdog();
-        if (onCanPlayRef.current) {
-          audio.removeEventListener('canplay', onCanPlayRef.current.canplay);
-          audio.removeEventListener('loadeddata', onCanPlayRef.current.canplay);
-          audio.removeEventListener('loadedmetadata', onCanPlayRef.current.canplay);
-          audio.removeEventListener('error', onCanPlayRef.current.error);
-          onCanPlayRef.current = null;
+      const detachSessionListeners = () => {
+        if (!onCanPlayRef.current) return;
+        audio.removeEventListener('canplay', onCanPlayRef.current.canplay);
+        audio.removeEventListener('loadeddata', onCanPlayRef.current.canplay);
+        audio.removeEventListener('loadedmetadata', onCanPlayRef.current.canplay);
+        if (onCanPlayRef.current.durationchange) {
+          audio.removeEventListener('durationchange', onCanPlayRef.current.durationchange);
         }
-        // 仅在音频确认可播放后回写有效直链缓存，避免坏链反向污染缓存
-        if (!activeSong.isLocal && !usedLocalMatch && audio.src.startsWith('http')) {
-          resourceCache.setUrl(activeSong.source, resolveOnlineApiId(activeSong), getPreferredQuality(), audio.src);
+        audio.removeEventListener('error', onCanPlayRef.current.error);
+        onCanPlayRef.current = null;
+      };
+
+      const finalizePendingHeal = () => {
+        if (!pendingHealInfo) return;
+        const { sourceName, reason } = pendingHealInfo;
+        pendingHealInfo = null;
+        healSongInStorageAndState(song, activeSong);
+        if (reason === 'trial') {
+          toast.success(`原音源仅为试听片段，已自动切换至【${sourceName}】播放完整版`);
+        } else if (reason === 'empty') {
+          toast.success(`原音源已失效，已自动为您切换至【${sourceName}】播放`);
+        } else {
+          toast.success(`原音源播放受阻，已为您自动切换至【${sourceName}】继续播放`);
         }
-        applyStartPosition();
-        startPlaybackIfNeeded();
-        if (playIntentRef.current && audio.paused) {
-          audio.play().catch(e => console.warn('Retry play on canplay:', e));
-        }
+      };
+
+      const isCurrentAudioTrial = (): boolean => {
+        if (activeSong.isLocal || usedLocalMatch || allowTrialFallback) return false;
+        const dur = audio.duration;
+        if (!Number.isFinite(dur) || dur <= 0) return false;
+        return isTrialAudioDuration(dur, expectedDuration);
       };
 
       const armLoadWatchdog = () => {
@@ -1287,9 +1314,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const switchAudioCandidate = (nextSrc: string) => {
         clearLoadWatchdog();
+        suppressPauseSyncRef.current = true;
+        playUrl = nextSrc;
         mediaReady = false;
         handlingError = false;
         startedPlayback = false;
+        if (!onCanPlayRef.current) {
+          attachSessionListeners();
+        }
         audio.removeAttribute('src');
         audio.src = nextSrc;
         if (nextSrc.startsWith('blob:')) {
@@ -1302,10 +1334,34 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         armLoadWatchdog();
       };
 
-      const onError = () => {
+      const triggerFailover = (reason: 'error' | 'trial') => {
         if (currentSession !== playSessionIdRef.current || handlingError) return;
         handlingError = true;
         clearLoadWatchdog();
+
+        if (reason === 'trial') {
+          console.warn(
+            `[TrialDetect] 检测到试听片段 (${audio.duration.toFixed(1)}s / expected=${expectedDuration}s)，自动换源:`,
+            activeSong.source,
+            activeSong.name,
+          );
+          suppressPauseSyncRef.current = true;
+          if (prefetchTimerRef.current) {
+            clearTimeout(prefetchTimerRef.current);
+            prefetchTimerRef.current = null;
+          }
+          try {
+            audio.pause();
+          } catch (_) {}
+          if (!trialFallbackCandidate && audio.src && audio.src.startsWith('http')) {
+            trialFallbackCandidate = { url: audio.src, song: activeSong };
+          }
+          if (!notifiedTrialSwitch) {
+            notifiedTrialSwitch = true;
+            toast.info('检测到当前音源仅为试听片段，正在自动切换其他音源...');
+          }
+        }
+
         if (audio.src && audio.src.startsWith('http')) {
           failedUrls.add(audio.src);
         }
@@ -1359,6 +1415,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   name: activeSong.name,
                   singer: activeSong.artist,
                   artist: activeSong.artist,
+                  duration: expectedDuration,
                 });
                 if (currentSession !== playSessionIdRef.current) return;
                 candidateUrls = fetched.filter(u => u && !failedUrls.has(u));
@@ -1374,31 +1431,41 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 }
               }
 
-              // 当前平台所有备选直链均失败，记录已耗尽平台并依次尝试未试过的跨平台音源
+              // 当前平台所有备选直链均失败或为试听，记录已耗尽平台并依次尝试未试过的跨平台音源
               failedSources.add(activeSong.source);
               while (true) {
-                console.log(`[Failover] 平台候选直链全部失败，启动跨源自动兜底: ${activeSong.artist} - ${activeSong.name}`);
-                const fallback = await MusicApiService.resolveCrossPlatformFallback(activeSong, quality, {
-                  excludeUrls: failedUrls,
-                  excludeSources: Array.from(failedSources),
-                });
+                console.log(`[Failover] 平台候选直链全部失败/试听，启动跨源自动兜底: ${activeSong.artist} - ${activeSong.name}`);
+                const fallback = await MusicApiService.resolveCrossPlatformFallback(
+                  {
+                    ...activeSong,
+                    duration: expectedDuration,
+                  },
+                  quality,
+                  {
+                    excludeUrls: failedUrls,
+                    excludeSources: Array.from(failedSources),
+                  },
+                );
                 if (currentSession !== playSessionIdRef.current) return;
                 if (!fallback) break;
 
                 const { fallbackSong, playUrl: fallbackUrl, playUrls: fallbackUrls, sourceName } = fallback;
                 failedSources.add(fallbackSong.source);
-                toast.success(`原音源播放受阻，已为您自动切换至【${sourceName}】继续播放`);
+                if (expectedDuration <= 0 && fallbackSong.duration > 0) {
+                  expectedDuration = fallbackSong.duration;
+                }
                 const healedSong: Song = {
                   ...activeSong,
                   id: `online_${fallbackSong.source}_${fallbackSong.id}`,
                   originalId: fallbackSong.id,
                   source: fallbackSong.source,
+                  duration: fallbackSong.duration || activeSong.duration,
                   pic: fallbackSong.pic || activeSong.pic,
                   pic_id: fallbackSong.pic_id,
                   lyric_id: fallbackSong.lyric_id,
                 };
-                healSongInStorageAndState(activeSong, healedSong);
                 activeSong = healedSong;
+                pendingHealInfo = { sourceName, reason };
                 candidateUrls = (fallbackUrls || [fallbackUrl]).filter(u => u && !failedUrls.has(u));
                 candidateIndex = 1;
                 if (candidateUrls[0]) {
@@ -1410,6 +1477,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               console.warn('Failover audio retry failed:', err);
             }
           }
+
+          if (trialFallbackCandidate && !allowTrialFallback) {
+            allowTrialFallback = true;
+            pendingHealInfo = null;
+            activeSong = trialFallbackCandidate.song;
+            toast.warning('全网未找到其他完整音源，将继续播放当前试听片段');
+            switchAudioCandidate(trialFallbackCandidate.url);
+            return;
+          }
+
           handlingError = false;
           console.error('Audio playback error:', audio.error);
           playIntentRef.current = false;
@@ -1433,11 +1510,69 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         })();
       };
 
-      onCanPlayRef.current = { canplay: onCanPlay, error: onError };
-      audio.addEventListener('canplay', onCanPlay);
-      audio.addEventListener('loadeddata', onCanPlay);
-      audio.addEventListener('loadedmetadata', onCanPlay);
-      audio.addEventListener('error', onError);
+      const onError = () => triggerFailover('error');
+
+      const onCanPlay = () => {
+        if (currentSession !== playSessionIdRef.current || handlingError) return;
+        if (isCurrentAudioTrial()) {
+          triggerFailover('trial');
+          return;
+        }
+        if (mediaReady) return;
+        mediaReady = true;
+        clearLoadWatchdog();
+
+        const dur = audio.duration;
+        const hasValidDuration = Number.isFinite(dur) && dur > 0;
+        if (hasValidDuration || activeSong.isLocal || usedLocalMatch || allowTrialFallback) {
+          detachSessionListeners();
+          // 仅在音频确认可播放且非试听后回写有效直链缓存，避免坏链或试听链反向污染缓存
+          if (!activeSong.isLocal && !usedLocalMatch && !allowTrialFallback && audio.src.startsWith('http')) {
+            resourceCache.setUrl(activeSong.source, resolveOnlineApiId(activeSong), getPreferredQuality(), audio.src);
+          }
+          finalizePendingHeal();
+        } else if (onCanPlayRef.current) {
+          // 流式分块尚未拿到明确 duration 时保留 durationchange / error 监听，防止后续切出 30s 试听逃逸
+          audio.removeEventListener('canplay', onCanPlayRef.current.canplay);
+          audio.removeEventListener('loadeddata', onCanPlayRef.current.canplay);
+          audio.removeEventListener('loadedmetadata', onCanPlayRef.current.canplay);
+        }
+
+        applyStartPosition();
+        startPlaybackIfNeeded();
+        if (playIntentRef.current && audio.paused) {
+          audio.play().catch(e => console.warn('Retry play on canplay:', e));
+        }
+      };
+
+      const onDurationChange = () => {
+        if (currentSession !== playSessionIdRef.current || handlingError) return;
+        const dur = audio.duration;
+        if (!Number.isFinite(dur) || dur <= 0) return;
+        if (isCurrentAudioTrial()) {
+          triggerFailover('trial');
+          return;
+        }
+        if (mediaReady) {
+          detachSessionListeners();
+          if (!activeSong.isLocal && !usedLocalMatch && !allowTrialFallback && audio.src.startsWith('http')) {
+            resourceCache.setUrl(activeSong.source, resolveOnlineApiId(activeSong), getPreferredQuality(), audio.src);
+          }
+          finalizePendingHeal();
+        }
+      };
+
+      const attachSessionListeners = () => {
+        detachSessionListeners();
+        onCanPlayRef.current = { canplay: onCanPlay, durationchange: onDurationChange, error: onError };
+        audio.addEventListener('canplay', onCanPlay);
+        audio.addEventListener('loadeddata', onCanPlay);
+        audio.addEventListener('loadedmetadata', onCanPlay);
+        audio.addEventListener('durationchange', onDurationChange);
+        audio.addEventListener('error', onError);
+      };
+
+      attachSessionListeners();
 
       // 直接给 audio 元素赋予新地址，保留已有的用户手势与前台播放授权
       if (audio.src !== playUrl) {
@@ -1649,6 +1784,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       isPlayingRef.current = false;
       playbackActions.setIsPlaying(false);
     } else {
+      if (
+        !currentSong.isLocal &&
+        Number.isFinite(audio.duration) &&
+        audio.duration > 0 &&
+        isTrialAudioDuration(audio.duration, currentSong.duration)
+      ) {
+        const idx = playIndexRef.current >= 0 ? playIndexRef.current : 0;
+        playSongAtIndex(idx, { forceReplay: true });
+        return;
+      }
       consecutiveErrorCountRef.current = 0;
       playIntentRef.current = true;
       audio.play()
@@ -2008,6 +2153,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       name: song.name,
       singer: song.artist,
       artist: song.artist,
+      duration: song.duration,
     });
     const allPrimaryUrls = Array.from(
       new Set([cachedUrl, ...platformUrls].filter((u): u is string => Boolean(u))),
@@ -2036,7 +2182,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           fallbackSong.id,
           fallbackSong.source,
           quality,
-          { name: fallbackSong.name, singer: fallbackSong.artist, artist: fallbackSong.artist },
+          {
+            name: fallbackSong.name,
+            singer: fallbackSong.artist,
+            artist: fallbackSong.artist,
+            duration: fallbackSong.duration || song.duration,
+          },
         );
         const allFallbackUrls = Array.from(
           new Set([fallbackUrl, ...extraFallbackUrls].filter((u): u is string => Boolean(u))),
