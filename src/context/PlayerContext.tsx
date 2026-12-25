@@ -34,6 +34,10 @@ import { playbackActions } from '../services/playbackProgress';
 import { usePlaybackProgress } from '../services/playbackProgress';
 import { isAndroid, isMobileShell } from '../utils/platform';
 import {
+  isNativePlayerAvailable,
+  getNativeAudioElement,
+} from '../services/nativeAudio';
+import {
   updateMediaSessionMetadata,
   updateMediaSessionPlaybackState,
   updateMediaSessionPositionState,
@@ -255,7 +259,36 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
   // 缓存当前歌曲的结构化歌词数据（原文+翻译+罗马音），供偏移/翻译切换时重建
   const rawLyricDataRef = useRef<{ original: string; translated: string; romanized: string }>({ original: '', translated: '', romanized: '' });
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const useNativeAudio = isNativePlayerAvailable();
+  const audioRef = useRef<HTMLAudioElement | null>(
+    useNativeAudio ? (getNativeAudioElement() as unknown as HTMLAudioElement) : null,
+  );
+  const plannedNextRef = useRef<{
+    index: number;
+    song: Song;
+    url: string;
+    usedLocalMatch: boolean;
+    localPath: string | null;
+  } | null>(null);
+  const playSongAtIndexRef = useRef<(
+    targetIndex: number,
+    options?: {
+      forceReplay?: boolean;
+      startPosition?: number;
+      fromAutoSkip?: boolean;
+      adoptedNative?: {
+        index: number;
+        song: Song;
+        url: string;
+        usedLocalMatch: boolean;
+        localPath: string | null;
+      };
+    },
+  ) => void>(() => {});
+  const buildAudioCacheKey = (song: Song, isLocalFile: boolean): string => {
+    if (isLocalFile || song.isLocal) return '';
+    return `audio:${song.source}:${resolveOnlineApiId(song)}:${getPreferredQuality()}`;
+  };
   const currentSongRef = useRef<Song | null>(null);
   const localSongsRef = useRef<Song[]>(localSongs);
   const playModeRef = useRef<PlayMode>(playMode);
@@ -294,6 +327,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   useEffect(() => {
+    if (useNativeAudio) {
+      getNativeAudioElement().setRepeatOne(playModeRef.current === 'single-loop');
+      return () => {
+        if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current);
+      };
+    }
     if (!preloadAudioRef.current && typeof window !== 'undefined') {
       const pAudio = new Audio();
       pAudio.preload = 'auto';
@@ -322,12 +361,68 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   useEffect(() => {
     playModeRef.current = playMode;
+    if (!useNativeAudio) return;
+    const isSingle = playMode === 'single-loop';
+    getNativeAudioElement().setRepeatOne(isSingle);
+    plannedNextRef.current = null;
+    if (!isSingle && isPlayingRef.current && playIndexRef.current >= 0) {
+      if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = setTimeout(() => {
+        void prefetchNextSong(playIndexRef.current);
+        prefetchTimerRef.current = null;
+      }, 300);
+    }
   }, [playMode]);
+
+  useEffect(() => {
+    if (!useNativeAudio) return;
+    const nativeEl = getNativeAudioElement();
+    const onNativeTrackChange = () => {
+      const planned = plannedNextRef.current;
+      plannedNextRef.current = null;
+      if (!planned) return;
+      const pl = playlistRef.current;
+      let actualIdx = -1;
+      if (pl[planned.index]?.id === planned.song.id) {
+        actualIdx = planned.index;
+      } else {
+        actualIdx = pl.findIndex(s => s.id === planned.song.id);
+      }
+      if (actualIdx >= 0) {
+        playSongAtIndexRef.current(actualIdx, { adoptedNative: planned });
+      }
+    };
+    nativeEl.addEventListener('nativetrackchange', onNativeTrackChange);
+    return () => {
+      nativeEl.removeEventListener('nativetrackchange', onNativeTrackChange);
+    };
+  }, []);
 
   useEffect(() => {
     // 持久化时剥离在线流 URL，避免重启后复用失效 CDN 链接
     storage.setJSON(StorageKeys.CURRENT_PLAYLIST, playlist.map(stripEphemeralStreamUrl));
     playlistRef.current = playlist;
+    if (useNativeAudio && plannedNextRef.current) {
+      const curIdx = playIndexRef.current;
+      const plannedSongId = plannedNextRef.current.song.id;
+      const stillValid =
+        playlist.length > 1 &&
+        playModeRef.current !== 'single-loop' &&
+        (playModeRef.current === 'random'
+          ? playlist.some(s => s.id === plannedSongId)
+          : playlist[(curIdx + 1) % playlist.length]?.id === plannedSongId);
+      if (!stillValid) {
+        plannedNextRef.current = null;
+        getNativeAudioElement().clearNextTrack();
+        if (isPlayingRef.current && curIdx >= 0 && curIdx < playlist.length && playModeRef.current !== 'single-loop') {
+          if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current);
+          prefetchTimerRef.current = setTimeout(() => {
+            void prefetchNextSong(playIndexRef.current);
+            prefetchTimerRef.current = null;
+          }, 300);
+        }
+      }
+    }
   }, [playlist]);
 
   useEffect(() => {
@@ -380,7 +475,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       // Android WebView 下隐藏/不可见的 <audio> 在自然播放结束时 ended 事件可能丢失，
       // 用 timeupdate 兜底：接近末尾且本次未处理过结束时主动连播。
-      if (!endedGuardRef.current
+      // Android Media3 原生引擎下关闭此兜底，避免与原生队列无缝切歌冲突。
+      if (!useNativeAudio
+        && !endedGuardRef.current
         && audio.duration && !Number.isNaN(audio.duration)
         && audio.duration > 1
         && audio.currentTime >= audio.duration - 0.3) {
@@ -614,6 +711,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
           if (preUrl && audioRef.current && !audioRef.current.src && !isPlayingRef.current) {
             const targetAudio = audioRef.current;
+            if (useNativeAudio) {
+              getNativeAudioElement().setTrackContext({
+                cacheKey: buildAudioCacheKey(currentSong, Boolean(matchedLocalPath || currentSong.isLocal)),
+                title: currentSong.name,
+                artist: currentSong.artist,
+                coverUrl: resolveImageUrl(currentSong.pic) || currentSong.pic || '',
+              });
+            }
             targetAudio.src = preUrl;
             if (preUrl.startsWith('blob:')) {
               activeBlobUrlRef.current = preUrl;
@@ -722,7 +827,76 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const prefetchNextSong = async (currentIndex: number) => {
     const pl = playlistRef.current;
-    if (!pl || pl.length <= 1) return;
+    if (!pl || pl.length <= 1) {
+      if (useNativeAudio) {
+        plannedNextRef.current = null;
+        getNativeAudioElement().clearNextTrack();
+      }
+      return;
+    }
+
+    if (useNativeAudio) {
+      if (playModeRef.current === 'single-loop' || !getPreloadNextSong()) {
+        plannedNextRef.current = null;
+        getNativeAudioElement().clearNextTrack();
+        return;
+      }
+
+      const targetIdx = playModeRef.current === 'random'
+        ? Math.floor(Math.random() * pl.length)
+        : (currentIndex + 1) % pl.length;
+      const nextSong = pl[targetIdx];
+      if (!nextSong) return;
+
+      try {
+        const matchedLocalPath = await resolveExistingLocalAudioFile(nextSong);
+        const nextPlayUrl = matchedLocalPath
+          ? matchedLocalPath
+          : (nextSong.isLocal ? null : await resolveOnlinePlayUrl(nextSong).catch(() => null));
+
+        let nextPicUrl = nextSong.pic || null;
+        if (!nextPicUrl && nextSong.pic_id) {
+          const cachedPic = resourceCache.getPic(nextSong.source, nextSong.pic_id);
+          if (cachedPic) {
+            nextPicUrl = cachedPic;
+          } else {
+            nextPicUrl = await MusicApiService.getSongPic(nextSong.pic_id, nextSong.source)
+              .then(pic => {
+                if (pic) resourceCache.setPic(nextSong.source, nextSong.pic_id!, pic);
+                return pic;
+              })
+              .catch(() => null);
+          }
+        }
+
+        // 若预取期间用户已切歌或切换为单曲循环，放弃过期的预载结果
+        if (playIndexRef.current !== currentIndex || (playModeRef.current as PlayMode) === 'single-loop') return;
+
+        if (nextPlayUrl) {
+          plannedNextRef.current = {
+            index: targetIdx,
+            song: nextSong,
+            url: nextPlayUrl,
+            usedLocalMatch: Boolean(matchedLocalPath),
+            localPath: matchedLocalPath,
+          };
+          getNativeAudioElement().setNextTrack({
+            url: nextPlayUrl,
+            cacheKey: buildAudioCacheKey(nextSong, Boolean(matchedLocalPath || nextSong.isLocal)),
+            title: nextSong.name,
+            artist: nextSong.artist,
+            coverUrl: resolveImageUrl(nextPicUrl) || nextPicUrl || '',
+          });
+        } else {
+          plannedNextRef.current = null;
+          getNativeAudioElement().clearNextTrack();
+        }
+      } catch (e) {
+        console.warn('Prefetch next song for native player failed:', e);
+      }
+      return;
+    }
+
     // 精准锁定紧随其后的下一首歌曲（只缓冲下一首，避免流量浪费与带宽竞争）
     const targetIdx = playModeRef.current === 'random'
       ? Math.floor(Math.random() * pl.length)
@@ -772,7 +946,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
    */
   const playSongAtIndex = (
     targetIndex: number,
-    options: { forceReplay?: boolean; startPosition?: number; fromAutoSkip?: boolean } = {},
+    options: {
+      forceReplay?: boolean;
+      startPosition?: number;
+      fromAutoSkip?: boolean;
+      adoptedNative?: {
+        index: number;
+        song: Song;
+        url: string;
+        usedLocalMatch: boolean;
+        localPath: string | null;
+      };
+    } = {},
   ) => {
     const pl = playlistRef.current;
     if (pl.length === 0 || targetIndex < 0 || targetIndex >= pl.length) return;
@@ -785,7 +970,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     }
 
-    const targetSong = pl[targetIndex];
+    const targetSong = options.adoptedNative?.song || pl[targetIndex];
     const isSameIndex = targetIndex === playIndexRef.current;
 
     playIndexRef.current = targetIndex;
@@ -804,13 +989,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       storage.setString(StorageKeys.LAST_PLAY_POSITION, '0');
     }
 
-    if (isSameIndex && !options.forceReplay && audioRef.current && audioRef.current.src && !audioRef.current.error) {
+    if (options.adoptedNative) {
+      void loadSongDetails(targetSong, options.startPosition, options.adoptedNative);
+    } else if (isSameIndex && !options.forceReplay && audioRef.current && audioRef.current.src && !audioRef.current.error) {
       audioRef.current.currentTime = options.startPosition || 0;
       audioRef.current.play().catch(console.error);
     } else {
       void loadSongDetails(targetSong, options.startPosition);
     }
   };
+  playSongAtIndexRef.current = playSongAtIndex;
 
   // 仅在首次启动或外部清空歌单时作为保底同步
   useEffect(() => {
@@ -890,6 +1078,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
    */
   const resolveLocalAudioUrl = async (filePath?: string | null): Promise<string | null> => {
     if (!isTauri || !filePath) return null;
+    if (useNativeAudio) return filePath;
     try {
       const streamUrl = await getLocalAudioStreamUrl(filePath);
       if (streamUrl) return streamUrl;
@@ -986,7 +1175,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return playUrl;
   };
 
-  const loadSongDetails = async (song: Song, startPosition?: number) => {
+  const loadSongDetails = async (
+    song: Song,
+    startPosition?: number,
+    adoptedNative?: {
+      index: number;
+      song: Song;
+      url: string;
+      usedLocalMatch: boolean;
+      localPath: string | null;
+    },
+  ) => {
     const audio = audioRef.current;
     if (!audio) return;
 
@@ -1012,25 +1211,39 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       onCanPlayRef.current = null;
     }
 
-    // 切断旧音频播放并物理重置，清空旧 src 与时间，切歌期间彻底阻断旧音频发事件
-    try {
-      audio.pause();
-      audio.currentTime = 0;
-      audio.removeAttribute('src');
-      audio.load();
-      revokeActiveBlobUrl();
-    } catch (_e) {}
+    if (!adoptedNative) {
+      // 切断旧音频播放并物理重置，清空旧 src 与时间，切歌期间彻底阻断旧音频发事件
+      plannedNextRef.current = null;
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.removeAttribute('src');
+        audio.load();
+        revokeActiveBlobUrl();
+      } catch (_e) {}
 
-    // 整段加载期间忽略 pause 同步：pause()/换 src/WebAudio 初始化都可能触发 pause
-    suppressPauseSyncRef.current = true;
-    const wantPlay = playIntentRef.current || isPlayingRef.current;
-    if (wantPlay) playIntentRef.current = true;
-    
-    playbackActions.reset();
-    setLyrics([]);
-    rawLyricDataRef.current = { original: '', translated: '', romanized: '' };
-    if (wantPlay) {
+      // 整段加载期间忽略 pause 同步：pause()/换 src/WebAudio 初始化都可能触发 pause
+      suppressPauseSyncRef.current = true;
+      const wantPlay = playIntentRef.current || isPlayingRef.current;
+      if (wantPlay) playIntentRef.current = true;
+
+      playbackActions.reset();
+      setLyrics([]);
+      rawLyricDataRef.current = { original: '', translated: '', romanized: '' };
+      if (wantPlay) {
+        isPlayingRef.current = true;
+        playbackActions.setIsPlaying(true);
+      }
+    } else {
+      // 原生无缝切歌接管：保留正在播放的原生音频流，仅重置界面状态
+      suppressPauseSyncRef.current = false;
+      playIntentRef.current = true;
       isPlayingRef.current = true;
+      setIsLoading(false);
+      setLyrics([]);
+      rawLyricDataRef.current = { original: '', translated: '', romanized: '' };
+      playbackActions.setCurrentTime(Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+      playbackActions.setDuration(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0);
       playbackActions.setIsPlaying(true);
     }
 
@@ -1045,14 +1258,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     try {
-      const matchedLocalPath = await resolveExistingLocalAudioFile(song);
+      const matchedLocalPath = adoptedNative
+        ? adoptedNative.localPath
+        : await resolveExistingLocalAudioFile(song);
       if (currentSession !== playSessionIdRef.current) return;
 
-      let usedLocalMatch = Boolean(matchedLocalPath);
-      setIsLoading(!song.isLocal && !usedLocalMatch);
-      let playUrl: string | null = null;
-      let activeSong: Song = song;
-      let expectedDuration = song.duration || 0;
+      let usedLocalMatch = adoptedNative ? adoptedNative.usedLocalMatch : Boolean(matchedLocalPath);
+      if (!adoptedNative) {
+        setIsLoading(!song.isLocal && !usedLocalMatch);
+      }
+      let playUrl: string | null = adoptedNative ? adoptedNative.url : null;
+      let activeSong: Song = adoptedNative ? adoptedNative.song : song;
+      let expectedDuration = activeSong.duration || 0;
       let trialFallbackCandidate: { url: string; song: Song } | null = null;
       let allowTrialFallback = false;
       let notifiedTrialSwitch = false;
@@ -1061,51 +1278,53 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       let candidateIndex = 0;
       let attemptedForceRefresh = false;
 
-      // 1. 优先使用本地已下载音频（首选本机 HTTP Range 流媒体，降级为 Blob URL），不存在时再解析在线音频直链
-      if (usedLocalMatch && matchedLocalPath) {
-        playUrl = await resolveLocalAudioUrl(matchedLocalPath);
-        if (!playUrl) {
-          usedLocalMatch = false;
-        }
-      }
-
-      if (!playUrl && !activeSong.isLocal) {
-        playUrl = await resolveOnlinePlayUrl(activeSong);
-      }
-
-      if (currentSession !== playSessionIdRef.current) {
-        return; // 用户已切换到其他歌曲，丢弃本次结果（suppress 由新会话接管）
-      }
-
-      // 跨平台自动兜底检测：若原音源无法解析直链，且非本地歌曲，自动启动全网跨平台智能搜索与匹配
-      if (!playUrl && !activeSong.isLocal) {
-        console.log(`[CrossFallback] 原音源(${activeSong.source})直链为空，尝试全网跨平台自动兜底: ${activeSong.artist} - ${activeSong.name}`);
-        toast.info(`原音源暂时失效，正在全网搜索可用音源...`);
-        const fallback = await MusicApiService.resolveCrossPlatformFallback(activeSong, getPreferredQuality());
-
-        if (currentSession !== playSessionIdRef.current) return;
-
-        if (fallback) {
-          const { fallbackSong, playUrl: fallbackUrl, playUrls: fallbackUrls, sourceName } = fallback;
-          playUrl = fallbackUrl;
-          candidateUrls = (fallbackUrls || [fallbackUrl]).filter(Boolean);
-          candidateIndex = 1;
-          attemptedForceRefresh = true;
-          if (expectedDuration <= 0 && fallbackSong.duration > 0) {
-            expectedDuration = fallbackSong.duration;
+      if (!adoptedNative) {
+        // 1. 优先使用本地已下载音频（首选本机 HTTP Range 流媒体，降级为 Blob URL），不存在时再解析在线音频直链
+        if (usedLocalMatch && matchedLocalPath) {
+          playUrl = await resolveLocalAudioUrl(matchedLocalPath);
+          if (!playUrl) {
+            usedLocalMatch = false;
           }
-          const healedSong: Song = {
-            ...activeSong,
-            id: `online_${fallbackSong.source}_${fallbackSong.id}`,
-            originalId: fallbackSong.id,
-            source: fallbackSong.source,
-            duration: fallbackSong.duration || activeSong.duration,
-            pic: fallbackSong.pic || activeSong.pic,
-            pic_id: fallbackSong.pic_id,
-            lyric_id: fallbackSong.lyric_id,
-          };
-          activeSong = healedSong;
-          pendingHealInfo = { sourceName, reason: 'empty' };
+        }
+
+        if (!playUrl && !activeSong.isLocal) {
+          playUrl = await resolveOnlinePlayUrl(activeSong);
+        }
+
+        if (currentSession !== playSessionIdRef.current) {
+          return; // 用户已切换到其他歌曲，丢弃本次结果（suppress 由新会话接管）
+        }
+
+        // 跨平台自动兜底检测：若原音源无法解析直链，且非本地歌曲，自动启动全网跨平台智能搜索与匹配
+        if (!playUrl && !activeSong.isLocal) {
+          console.log(`[CrossFallback] 原音源(${activeSong.source})直链为空，尝试全网跨平台自动兜底: ${activeSong.artist} - ${activeSong.name}`);
+          toast.info(`原音源暂时失效，正在全网搜索可用音源...`);
+          const fallback = await MusicApiService.resolveCrossPlatformFallback(activeSong, getPreferredQuality());
+
+          if (currentSession !== playSessionIdRef.current) return;
+
+          if (fallback) {
+            const { fallbackSong, playUrl: fallbackUrl, playUrls: fallbackUrls, sourceName } = fallback;
+            playUrl = fallbackUrl;
+            candidateUrls = (fallbackUrls || [fallbackUrl]).filter(Boolean);
+            candidateIndex = 1;
+            attemptedForceRefresh = true;
+            if (expectedDuration <= 0 && fallbackSong.duration > 0) {
+              expectedDuration = fallbackSong.duration;
+            }
+            const healedSong: Song = {
+              ...activeSong,
+              id: `online_${fallbackSong.source}_${fallbackSong.id}`,
+              originalId: fallbackSong.id,
+              source: fallbackSong.source,
+              duration: fallbackSong.duration || activeSong.duration,
+              pic: fallbackSong.pic || activeSong.pic,
+              pic_id: fallbackSong.pic_id,
+              lyric_id: fallbackSong.lyric_id,
+            };
+            activeSong = healedSong;
+            pendingHealInfo = { sourceName, reason: 'empty' };
+          }
         }
       }
 
@@ -1323,6 +1542,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           attachSessionListeners();
         }
         audio.removeAttribute('src');
+        if (useNativeAudio) {
+          getNativeAudioElement().setTrackContext({
+            cacheKey: buildAudioCacheKey(activeSong, activeSong.isLocal || usedLocalMatch),
+            title: activeSong.name,
+            artist: activeSong.artist,
+            coverUrl: resolveImageUrl(activeSong.pic) || activeSong.pic || '',
+          });
+        }
         audio.src = nextSrc;
         if (nextSrc.startsWith('blob:')) {
           activeBlobUrlRef.current = nextSrc;
@@ -1338,6 +1565,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (currentSession !== playSessionIdRef.current || handlingError) return;
         handlingError = true;
         clearLoadWatchdog();
+        if (useNativeAudio) {
+          getNativeAudioElement().evictCurrentCache();
+        }
 
         if (reason === 'trial') {
           console.warn(
@@ -1574,7 +1804,39 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       attachSessionListeners();
 
+      if (adoptedNative) {
+        startedPlayback = true;
+        consecutiveErrorCountRef.current = 0;
+        recordPlay(activeSong);
+        if (isCurrentAudioTrial()) {
+          triggerFailover('trial');
+          return;
+        }
+        const dur = audio.duration;
+        if (Number.isFinite(dur) && dur > 0) {
+          mediaReady = true;
+          if (!activeSong.isLocal && !usedLocalMatch && playUrl && playUrl.startsWith('http')) {
+            resourceCache.setUrl(activeSong.source, resolveOnlineApiId(activeSong), getPreferredQuality(), playUrl);
+          }
+          detachSessionListeners();
+        }
+        if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current);
+        prefetchTimerRef.current = setTimeout(() => {
+          void prefetchNextSong(playIndexRef.current);
+          prefetchTimerRef.current = null;
+        }, 4000);
+        return;
+      }
+
       // 直接给 audio 元素赋予新地址，保留已有的用户手势与前台播放授权
+      if (useNativeAudio) {
+        getNativeAudioElement().setTrackContext({
+          cacheKey: buildAudioCacheKey(activeSong, activeSong.isLocal || usedLocalMatch),
+          title: activeSong.name,
+          artist: activeSong.artist,
+          coverUrl: resolveImageUrl(activeSong.pic) || activeSong.pic || '',
+        });
+      }
       if (audio.src !== playUrl) {
         audio.src = playUrl;
       }
@@ -1973,6 +2235,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       playIndexRef.current = -1;
       isPlayingRef.current = false;
       playbackActions.setIsPlaying(false);
+      plannedNextRef.current = null;
       if (audioRef.current) audioRef.current.src = '';
     } else if (idx === playIndexRef.current) {
       const nextIdx = idx >= newPlaylist.length ? 0 : idx;
@@ -1992,6 +2255,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     playIndexRef.current = -1;
     isPlayingRef.current = false;
     playbackActions.setIsPlaying(false);
+    plannedNextRef.current = null;
     if (audioRef.current) audioRef.current.src = '';
     playbackActions.reset();
   };
@@ -2846,7 +3110,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       {/* 不设 crossOrigin：在线 CDN 常无 CORS，会导致 Android/WebView 无声或无法解码。
           不用 display:none：Android WebView 会把不可见媒体元素节流，导致 ended 事件丢失、
           播放结束不连播。改用屏幕外 1px 视觉隐藏，元素仍参与渲染/不被节流。 */}
-      <audio ref={audioRef} preload="auto" style={{ position: 'fixed', left: '-9999px', top: '-9999px', width: '1px', height: '1px', opacity: '0' }} />
+      {!useNativeAudio && (
+        <audio ref={audioRef} preload="auto" style={{ position: 'fixed', left: '-9999px', top: '-9999px', width: '1px', height: '1px', opacity: '0' }} />
+      )}
       {children}
     </PlayerContext.Provider>
   );

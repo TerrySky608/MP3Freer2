@@ -12,6 +12,14 @@
 #   public *;
 #}
 
+# Keep JavaScript interface classes and methods for WebView bridges
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.rog.mp3freer.MainActivity$AndroidMediaBridge { *; }
+-keep class com.rog.mp3freer.NativePlayerBridge { *; }
+
 # Uncomment this to preserve the line number information for
 # debugging stack traces.
 #-keepattributes SourceFile,LineNumberTable
